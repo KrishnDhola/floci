@@ -179,6 +179,16 @@ public class Cluster {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private Boolean createdWithAutoModeCompute;
 
+    /**
+     * The ARN of the IAM user or role that created the cluster, whose access entry EKS makes when the cluster has
+     * access entries and {@code bootstrapClusterCreatorAdminPermissions} on: as it is created, or once an update turns
+     * access entries on. Null for a cluster another kind of caller created, or one stored before Floci recorded it.
+     * Internal metadata omitted from AWS API responses.
+     */
+    @JsonProperty("creatorPrincipalArn")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String creatorPrincipalArn;
+
     private AccessConfig accessConfig;
 
     @JsonProperty("computeConfig")
@@ -238,6 +248,9 @@ public class Cluster {
     public void setCreatedWithAutoModeCompute(Boolean createdWithAutoModeCompute) {
         this.createdWithAutoModeCompute = createdWithAutoModeCompute;
     }
+
+    public String getCreatorPrincipalArn() { return creatorPrincipalArn; }
+    public void setCreatorPrincipalArn(String creatorPrincipalArn) { this.creatorPrincipalArn = creatorPrincipalArn; }
 
     public String getName() { return name; }
     public void setName(String name) { this.name = name; }
@@ -370,6 +383,7 @@ public class Cluster {
         c.defaultStorageClass = this.defaultStorageClass;
         c.joinedInstanceIds = this.joinedInstanceIds != null ? new ConcurrentHashMap<>(this.joinedInstanceIds) : null;
         c.createdWithAutoModeCompute = this.createdWithAutoModeCompute;
+        c.creatorPrincipalArn = this.creatorPrincipalArn;
         c.accessConfig = this.accessConfig;
         c.computeConfig = this.computeConfig;
         c.storageConfig = this.storageConfig;

@@ -9,8 +9,10 @@ import io.floci.aws.services.eks.model.Cluster;
 import io.floci.aws.services.eks.model.ClusterStatus;
 import io.floci.aws.services.eks.model.CreateAccessEntryRequest;
 import io.floci.aws.services.iam.IamService;
+import io.floci.aws.services.iam.IamService.CallerArns;
 import io.floci.aws.services.iam.IamService.EksSessionIdentity;
 import io.floci.aws.services.iam.model.IamRole;
+import io.floci.aws.services.iam.model.IamUser;
 import io.floci.aws.services.iam.model.InstanceProfile;
 import io.floci.aws.testutil.SigV4TokenTestHelper;
 import io.floci.core.storage.InMemoryStorage;
@@ -241,5 +243,92 @@ class EksWorkerAuthenticationTest {
 
     private void createEntry(String type) {
         entries.create(cluster, new CreateAccessEntryRequest(ROLE, type, null, null, null, null));
+    }
+
+    // Catches: a role session with a STANDARD entry given system:masters under IAM enforcement rather than the
+    // identity its entry names, its session's name not rendered as the user guide says, or the uid and extra values
+    // not aws-iam-authenticator's.
+    @Test
+    void underIamEnforcementARoleSessionIsTheIdentityItsAccessEntryNames() {
+        String admin = "arn:aws:iam::" + ACCOUNT + ":role/teams/admin";
+        when(iam.findRole(ACCOUNT, "admin")).thenReturn(Optional.of(new IamRole("AROAADMIN", "admin", "/teams/", admin,
+                "{}")));
+        entries.create(cluster, new CreateAccessEntryRequest(admin, "STANDARD",
+                "ops:{{SessionName}}:{{SessionNameRaw}}", List.of("ops"), null, null));
+        session(ACCOUNT, admin);
+        when(iam.resolveCallerArns(KEY)).thenReturn(Optional.of(new CallerArns(
+                "arn:aws:sts::" + ACCOUNT + ":assumed-role/admin/jane@example.com", admin, CallerArns.TYPE_ASSUMED_ROLE,
+                "AROAADMIN:jane@example.com", null, false)));
+
+        Map<String, Object> user = enforcing(true).authenticateWithAccessEntries(verified, "demo", ACCOUNT, REGION,
+                CREATED.toString()).orElseThrow();
+
+        assertEquals("ops:jane-example.com:jane@example.com", user.get("username"));
+        assertEquals(List.of("ops"), user.get("groups"));
+        assertEquals("aws-iam-authenticator:" + ACCOUNT + ":AROAADMIN:jane@example.com", user.get("uid"));
+        Map<?, ?> extra = (Map<?, ?>) user.get("extra");
+        assertEquals(List.of("arn:aws:sts::" + ACCOUNT + ":assumed-role/admin/jane@example.com"), extra.get("arn"));
+        assertEquals(List.of("arn:aws:iam::" + ACCOUNT + ":role/admin"), extra.get("canonicalArn"));
+        assertEquals(List.of("jane@example.com"), extra.get("sessionName"));
+        assertEquals(List.of(KEY), extra.get("accessKeyId"));
+        assertEquals(List.of("AROAADMIN:jane@example.com"), extra.get("principalId"));
+        assertEquals(1, ((List<?>) extra.get(EksWorkerAuthentication.ACCESS_ENTRY_EXTRA)).size());
+    }
+
+    // Catches: an IAM user without an access entry, or one made again under its ARN, authenticated under IAM
+    // enforcement (as system:masters, or as the old entry's identity), or the account's root refused.
+    @Test
+    void underIamEnforcementOnlyAnEntrysOwnPrincipalAndTheAccountsRootAreAuthenticated() {
+        String userArn = "arn:aws:iam::" + ACCOUNT + ":user/jane";
+        IamUser jane = new IamUser("AIDAJANE", "jane", "/", userArn);
+        when(iam.findEksSessionIdentity(LONG_TERM_KEY)).thenReturn(Optional.empty());
+        when(iam.resolveCallerArns(LONG_TERM_KEY)).thenReturn(Optional.of(new CallerArns(userArn, userArn,
+                CallerArns.TYPE_USER, "AIDAJANE", "jane", false)));
+        EksWorkerAuthentication enforced = enforcing(true);
+
+        assertTrue(enforced.authenticateWithAccessEntries(longTermToken(ACCOUNT), "demo", ACCOUNT, REGION,
+                CREATED.toString()).isEmpty());
+
+        when(iam.findUser(ACCOUNT, "jane")).thenReturn(Optional.of(jane));
+        entries.create(cluster, new CreateAccessEntryRequest(userArn, "STANDARD", null, List.of("viewers"), null,
+                null));
+        Map<String, Object> user = enforced.authenticateWithAccessEntries(longTermToken(ACCOUNT), "demo", ACCOUNT,
+                REGION, CREATED.toString()).orElseThrow();
+        assertEquals(userArn, user.get("username"));
+        assertEquals(List.of("viewers"), user.get("groups"));
+
+        when(iam.resolveCallerArns(LONG_TERM_KEY)).thenReturn(Optional.of(new CallerArns(userArn, userArn,
+                CallerArns.TYPE_USER, "AIDAJANEAGAIN", "jane", false)));
+        assertTrue(enforced.authenticateWithAccessEntries(longTermToken(ACCOUNT), "demo", ACCOUNT, REGION,
+                CREATED.toString()).isEmpty());
+
+        when(iam.resolveCallerArns(LONG_TERM_KEY)).thenReturn(Optional.empty());
+        assertEquals(List.of("system:masters"), enforced.authenticateWithAccessEntries(longTermToken(ACCOUNT), "demo",
+                ACCOUNT, REGION, CREATED.toString()).orElseThrow().get("groups"));
+        assertTrue(enforced.authenticateWithAccessEntries(longTermToken(OTHER_ACCOUNT), "demo", ACCOUNT, REGION,
+                CREATED.toString()).isEmpty());
+    }
+
+    // Catches: access entries applied without IAM enforcement, or in CONFIG_MAP mode, which has none, so callers that
+    // had cluster admin lose it; or a cluster the path's scope doesn't name answered with the legacy identity.
+    @Test
+    void withoutIamEnforcementOrInConfigMapModeCallersKeepTheLegacyIdentity() {
+        when(iam.findEksSessionIdentity(LONG_TERM_KEY)).thenReturn(Optional.empty());
+
+        assertEquals(List.of("system:masters"), enforcing(false).authenticateWithAccessEntries(longTermToken(ACCOUNT),
+                "demo", ACCOUNT, REGION, CREATED.toString()).orElseThrow().get("groups"));
+        cluster.setAccessConfig(new AccessConfig("CONFIG_MAP", true));
+        assertEquals(List.of("system:masters"), enforcing(true).authenticateWithAccessEntries(longTermToken(ACCOUNT),
+                "demo", ACCOUNT, REGION, CREATED.toString()).orElseThrow().get("groups"));
+        assertTrue(enforcing(true).authenticateWithAccessEntries(longTermToken(ACCOUNT), "demo", ACCOUNT, REGION,
+                CREATED.plusSeconds(1).toString()).isEmpty());
+        verify(iam, never()).resolveCallerArns(any());
+    }
+
+    private EksWorkerAuthentication enforcing(boolean enforcement) {
+        EmulatorConfig enforced = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(enforced.defaultAccountId()).thenReturn(DEFAULT_ACCOUNT);
+        when(enforced.services().iam().enforcementEnabled()).thenReturn(enforcement);
+        return new EksWorkerAuthentication(iam, eks, ec2, entries, enforced);
     }
 }

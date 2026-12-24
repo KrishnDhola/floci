@@ -52,6 +52,7 @@ import io.floci.aws.services.eks.model.EncryptionConfig;
 import io.floci.aws.services.eks.model.FargateProfile;
 import io.floci.aws.services.eks.model.FargateProfileStatus;
 import io.floci.aws.services.eks.model.KubernetesNetworkConfig;
+import io.floci.aws.services.eks.model.KubernetesPolicyRule;
 import io.floci.aws.services.eks.model.LogSetup;
 import io.floci.aws.services.eks.model.Logging;
 import io.floci.aws.services.eks.model.Nodegroup;
@@ -1009,6 +1010,7 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
         cluster.setClientRequestToken(request.getClientRequestToken());
         cluster.setCreateRequest(requestSnapshot);
         cluster.setAccessConfig(accessConfig);
+        cluster.setCreatorPrincipalArn(accessEntries == null ? null : accessEntries.requestPrincipal());
         cluster.setComputeConfig(request.getComputeConfig());
         cluster.setCreatedWithAutoModeCompute(EksClusterManager.computeOn(cluster));
         cluster.setStorageConfig(request.getStorageConfig());
@@ -1109,11 +1111,12 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                 }
             }
 
-            // The entry and the cluster appear together, under the lock a delete removes entries under, so no
-            // reader sees an Auto Mode cluster without its node's entry.
+            // The entries and the cluster appear together, under the lock a delete removes entries under, so no
+            // reader sees an Auto Mode cluster without its node's entry, nor a cluster without its creator's.
             synchronized (clustersBeingDeleted) {
                 madeNodeEntry = true;
                 makeAutoModeNodeEntry(cluster);
+                makeCreatorEntry(cluster);
                 storage.put(clusterKey(region, name), cluster);
             }
         } catch (RuntimeException e) {
@@ -1490,6 +1493,10 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
             // Turning compute on, or moving off CONFIG_MAP while it is on, gives the node role its entry.
             ensureAutoModeNodeEntry(requireClusterInRequestRegion(name));
         }
+        if (requestedMode != null) {
+            // Moving off CONFIG_MAP turns access entries on, which gives the cluster's creator its entry.
+            ensureCreatorEntry(requireClusterInRequestRegion(name));
+        }
         LOG.infov("Updated the configuration of EKS cluster {0}: {1}", cluster.getName(),
                 updates.stream().map(Update::type).toList());
         return updates;
@@ -1561,17 +1568,38 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
 
     /**
      * Makes the STANDARD access entry an AWS service makes for its own service-linked role {@code roleArn} on
-     * {@code accountId}'s {@code cluster}, read again under the lock a delete removes entries under, as the node role's
-     * is: a cluster being deleted, or gone, gets none, so no entry outlives its cluster.
+     * {@code accountId}'s {@code cluster}, with the Kubernetes {@code rules} the service gives it, read again under the
+     * lock a delete removes entries under, as the node role's is: a cluster being deleted, or gone, gets none, so no
+     * entry outlives its cluster.
      */
-    public void ensureServiceLinkedRoleEntry(String accountId, Cluster cluster, String roleArn) {
+    public void ensureServiceLinkedRoleEntry(String accountId, Cluster cluster, String roleArn,
+                                             List<KubernetesPolicyRule> rules) {
         if (accessEntries == null) {
             return;
         }
         synchronized (clustersBeingDeleted) {
             findClusterForAccount(accountId, clusterKey(cluster))
                     .filter(current -> !isClusterDeleting(accountId, current))
-                    .ifPresent(current -> accessEntries.ensureServiceLinkedRoleEntry(current, roleArn));
+                    .ifPresent(current -> accessEntries.ensureServiceLinkedRoleEntry(current, roleArn, rules));
+        }
+    }
+
+    /** As {@link #ensureAutoModeNodeEntry}, for the entry of the cluster's creator. */
+    private void ensureCreatorEntry(Cluster cluster) {
+        if (accessEntries == null) {
+            return;
+        }
+        synchronized (clustersBeingDeleted) {
+            if (!isClusterDeleting(cluster.getAccountId(), cluster)
+                    && findClusterForAccount(cluster.getAccountId(), clusterKey(cluster)).isPresent()) {
+                makeCreatorEntry(cluster);
+            }
+        }
+    }
+
+    private void makeCreatorEntry(Cluster cluster) {
+        if (accessEntries != null) {
+            accessEntries.ensureCreatorEntry(cluster);
         }
     }
 

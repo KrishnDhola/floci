@@ -10,6 +10,7 @@ import io.floci.aws.services.eks.model.AssociatedAccessPolicy;
 import io.floci.aws.services.eks.model.Cluster;
 import io.floci.aws.services.eks.model.ClusterStatus;
 import io.floci.aws.services.eks.model.CreateAccessEntryRequest;
+import io.floci.aws.services.eks.model.KubernetesPolicyRule;
 import io.floci.aws.services.eks.model.UpdateAccessEntryRequest;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.IamRole;
@@ -437,9 +438,12 @@ class EksAccessEntryServiceTest {
         when(fixture.iam.findRole("123456789012", name)).thenReturn(Optional.of(
                 new IamRole("AROA-scraper", name, "/aws-service-role/scraper.aps.amazonaws.com/", linked, "{}")));
         assertThrows(AwsException.class, () -> fixture.service.create(fixture.cluster, request(linked, null, null)));
+        List<KubernetesPolicyRule> rules = List.of(
+                new KubernetesPolicyRule(List.of(""), List.of("nodes"), List.of("get", "list"), null),
+                new KubernetesPolicyRule(null, null, List.of("get"), List.of("/metrics")));
 
-        fixture.service.ensureServiceLinkedRoleEntry(fixture.cluster, linked);
-        fixture.service.ensureServiceLinkedRoleEntry(fixture.cluster, linked);
+        fixture.service.ensureServiceLinkedRoleEntry(fixture.cluster, linked, rules);
+        fixture.service.ensureServiceLinkedRoleEntry(fixture.cluster, linked, List.of());
 
         AccessEntry entry = fixture.service.describe(fixture.cluster, linked);
         assertEquals("STANDARD", entry.type());
@@ -451,6 +455,20 @@ class EksAccessEntryServiceTest {
                 .associatedAccessPolicies());
         assertEquals("AROA-scraper", fixture.storage.scan(key -> true).getFirst().principalId());
         assertEquals(List.of(linked), fixture.service.list(fixture.cluster, null, null).accessEntries());
+        // The service's rules, on no access policy, decide the role's requests on the whole cluster.
+        String username = "arn:aws:sts::123456789012:assumed-role/" + name + "/scraper";
+        String marker = fixture.service.entryMarker(username, entry);
+        assertTrue(fixture.service.allows(fixture.cluster, "123456789012", username, marker,
+                EksAccessPolicyPermissions.Request.onResource("list", "", "", "nodes", null)));
+        assertTrue(fixture.service.allows(fixture.cluster, "123456789012", username, marker,
+                EksAccessPolicyPermissions.Request.onPath("get", "/metrics")));
+        assertFalse(fixture.service.allows(fixture.cluster, "123456789012", username, marker,
+                EksAccessPolicyPermissions.Request.onResource("delete", "", "", "nodes", null)));
+        assertFalse(fixture.service.allows(fixture.cluster, "123456789012", username, marker,
+                EksAccessPolicyPermissions.Request.onResource("get", "kube-system", "", "secrets", null)));
+        fixture.service.update(fixture.cluster, linked, new UpdateAccessEntryRequest(List.of("viewers"), null, null));
+        assertTrue(fixture.service.allows(fixture.cluster, "123456789012", username, marker,
+                EksAccessPolicyPermissions.Request.onPath("get", "/metrics")));
 
         fixture.service.deleteIfPresent(fixture.cluster, linked);
         fixture.service.deleteIfPresent(fixture.cluster, linked);
@@ -461,14 +479,14 @@ class EksAccessEntryServiceTest {
     void aServiceLinkedRoleEntryIsNotMadeForARoleIamDoesNotHaveNorOverAnEntryTheRoleHas() {
         Fixture noRole = fixture();
         noRole.service.ensureServiceLinkedRoleEntry(noRole.cluster,
-                "arn:aws:iam::123456789012:role/aws-service-role/scraper.aps.amazonaws.com/Gone");
-        noRole.service.ensureServiceLinkedRoleEntry(noRole.cluster, null);
-        noRole.service.ensureServiceLinkedRoleEntry(noRole.cluster, "scraper-role");
+                "arn:aws:iam::123456789012:role/aws-service-role/scraper.aps.amazonaws.com/Gone", List.of());
+        noRole.service.ensureServiceLinkedRoleEntry(noRole.cluster, null, List.of());
+        noRole.service.ensureServiceLinkedRoleEntry(noRole.cluster, "scraper-role", List.of());
         assertTrue(noRole.storage.scan(key -> true).isEmpty());
 
         Fixture existing = fixture();
         AccessEntry created = existing.service.create(existing.cluster, request(PRINCIPAL, "STANDARD", null));
-        existing.service.ensureServiceLinkedRoleEntry(existing.cluster, PRINCIPAL);
+        existing.service.ensureServiceLinkedRoleEntry(existing.cluster, PRINCIPAL, List.of());
         assertEquals(created, existing.service.describe(existing.cluster, PRINCIPAL));
     }
 
@@ -601,6 +619,87 @@ class EksAccessEntryServiceTest {
 
     private static String cn(String arn) {
         return arn.replace("arn:aws:", "arn:aws-cn:");
+    }
+
+    // Catches: no entry for the creator of a cluster with access entries and the bootstrap permission, one made in
+    // CONFIG_MAP mode or with the permission off, or a policy or scope other than the vendored creator's.
+    @Test
+    void theCreatorOfAClusterWithAccessEntriesGetsTheVendoredClusterAdminEntry() {
+        Fixture fixture = fixture();
+        fixture.cluster.setCreatorPrincipalArn(PRINCIPAL);
+        fixture.cluster.setAccessConfig(new AccessConfig("CONFIG_MAP", true));
+        fixture.service.ensureCreatorEntry(fixture.cluster);
+        fixture.cluster.setAccessConfig(new AccessConfig("API", false));
+        fixture.service.ensureCreatorEntry(fixture.cluster);
+        assertTrue(fixture.service.list(fixture.cluster, null, null).accessEntries().isEmpty());
+
+        fixture.cluster.setAccessConfig(new AccessConfig("API_AND_CONFIG_MAP", true));
+        fixture.service.ensureCreatorEntry(fixture.cluster);
+
+        AccessEntry entry = fixture.service.describe(fixture.cluster, PRINCIPAL);
+        assertEquals("STANDARD", entry.type());
+        assertEquals("arn:aws:sts::123456789012:assumed-role/worker/{{SessionName}}", entry.username());
+        assertEquals(List.of(), entry.kubernetesGroups());
+        EksAccessPolicyPermissions.Creator creator = EksAccessPolicyPermissions.clusterCreator();
+        List<AssociatedAccessPolicy> policies = fixture.service.listAccessPolicies(fixture.cluster, PRINCIPAL, null,
+                null).associatedAccessPolicies();
+        assertEquals(List.of(ADMIN), policies.stream().map(AssociatedAccessPolicy::policyArn).toList());
+        assertEquals(new AccessScope(creator.scopeType(), List.of()), policies.getFirst().accessScope());
+    }
+
+    // Catches: an IAM user that created a cluster given no entry, or an entry the creator already has replaced.
+    @Test
+    void anIamUserCreatorGetsItsEntryAndOneItHasIsKept() {
+        Fixture fixture = fixture();
+        String user = "arn:aws:iam::123456789012:user/jane";
+        when(fixture.iam.findUser("123456789012", "jane")).thenReturn(Optional.of(
+                new IamUser("AIDAJANE", "jane", "/", user)));
+        fixture.cluster.setCreatorPrincipalArn(user);
+        fixture.cluster.setAccessConfig(new AccessConfig("API", true));
+
+        fixture.service.ensureCreatorEntry(fixture.cluster);
+        assertEquals(user, fixture.service.describe(fixture.cluster, user).username());
+
+        fixture.service.delete(fixture.cluster, user);
+        fixture.service.create(fixture.cluster, new CreateAccessEntryRequest(user, "STANDARD", "jane",
+                List.of("devs"), null, null));
+        fixture.service.ensureCreatorEntry(fixture.cluster);
+        assertEquals("jane", fixture.service.describe(fixture.cluster, user).username());
+        assertTrue(fixture.service.listAccessPolicies(fixture.cluster, user, null, null).associatedAccessPolicies()
+                .isEmpty());
+    }
+
+    // Catches: a request decided on an entry's policies for a marker given another username, or an edited one, or
+    // once the policy is disassociated or the entry made again; or the entry's policies not applied in their scope.
+    @Test
+    void aMarkedIdentityIsAllowedWhatItsEntrysPoliciesGiveInTheirScopeAndNoMore() {
+        Fixture fixture = fixture();
+        String user = "arn:aws:iam::123456789012:user/jane";
+        when(fixture.iam.findUser("123456789012", "jane")).thenReturn(Optional.of(
+                new IamUser("AIDAJANE", "jane", "/", user)));
+        AccessEntry entry = fixture.service.create(fixture.cluster, new CreateAccessEntryRequest(user, "STANDARD",
+                "jane", null, null, null));
+        fixture.service.associate(fixture.cluster, user, policy(VIEW, "namespace", List.of("dev-*")));
+        String marker = fixture.service.entryMarker("jane", entry);
+        EksAccessPolicyPermissions.Request getPod =
+                EksAccessPolicyPermissions.Request.onResource("get", "dev-a", "", "pods", null);
+
+        assertTrue(fixture.service.allows(fixture.cluster, "123456789012", "jane", marker, getPod));
+        assertFalse(fixture.service.allows(fixture.cluster, "123456789012", "jane", marker,
+                EksAccessPolicyPermissions.Request.onResource("get", "prod", "", "pods", null)));
+        assertFalse(fixture.service.allows(fixture.cluster, "123456789012", "john", marker, getPod));
+        assertFalse(fixture.service.allows(fixture.cluster, "123456789012", "jane", marker + "A", getPod));
+
+        fixture.service.disassociate(fixture.cluster, user, VIEW);
+        assertFalse(fixture.service.allows(fixture.cluster, "123456789012", "jane", marker, getPod));
+
+        fixture.service.delete(fixture.cluster, user);
+        AccessEntry again = fixture.service.create(fixture.cluster, new CreateAccessEntryRequest(user, "STANDARD",
+                "jane", null, null, null));
+        fixture.service.associate(fixture.cluster, user, policy(VIEW, "cluster", null));
+        assertFalse(fixture.service.allows(fixture.cluster, "123456789012", "jane", marker, getPod));
+        assertTrue(fixture.service.allows(fixture.cluster, "123456789012", "jane",
+                fixture.service.entryMarker("jane", again), getPod));
     }
 
     private static AssociateAccessPolicyRequest policy(String arn, String type, List<String> namespaces) {

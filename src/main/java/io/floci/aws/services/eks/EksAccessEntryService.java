@@ -8,6 +8,7 @@ import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.SignedMarkers;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.eks.model.AccessConfig;
 import io.floci.aws.services.eks.model.AccessEntry;
 import io.floci.aws.services.eks.model.AccessPolicy;
 import io.floci.aws.services.eks.model.AccessScope;
@@ -16,8 +17,11 @@ import io.floci.aws.services.eks.model.AssociatedAccessPolicy;
 import io.floci.aws.services.eks.model.Cluster;
 import io.floci.aws.services.eks.model.ClusterStatus;
 import io.floci.aws.services.eks.model.CreateAccessEntryRequest;
+import io.floci.aws.services.eks.model.KubernetesPolicyRule;
 import io.floci.aws.services.eks.model.UpdateAccessEntryRequest;
 import io.floci.aws.services.iam.IamService;
+import io.floci.aws.services.iam.IamService.CallerArns;
+import io.floci.aws.services.iam.RequestCallerResolver;
 import io.floci.aws.services.iam.model.IamRole;
 import io.floci.aws.services.iam.model.IamUser;
 import io.floci.core.storage.StorageBackend;
@@ -44,16 +48,27 @@ public class EksAccessEntryService {
     static final String AUTO_MODE_NODE_TYPE = "EC2";
     static final String AUTO_MODE_NODE_USERNAME = "system:node:{{SessionName}}";
     static final String AUTO_MODE_NODE_POLICY = "AmazonEKSAutoNodePolicy";
+    /** The access scope of an association on the whole cluster, as botocore's {@code AccessScopeType} names it. */
+    private static final String CLUSTER_SCOPE = "cluster";
 
     private final StorageBackend<String, StoredEntry> entries;
     /** Signs ListAccessPolicies tokens, so only a position this instance handed out is read back. */
     private final SignedMarkers accessPolicyMarkers = new SignedMarkers();
+    /**
+     * Signs the access entry a Kubernetes identity was authenticated by ({@link #entryMarker}), so the authorization
+     * webhook decides a request on an entry only for an identity the token webhook gave it, not one an impersonating
+     * request names.
+     */
+    private final SignedMarkers entryMarkers = new SignedMarkers();
     private final IamService iam;
     private final Clock clock;
+    /** Who makes the current request, as the creator of a cluster it creates; none outside a server. */
+    private final RequestCallerResolver callers;
 
     @Inject
-    public EksAccessEntryService(StorageFactory factory, IamService iam) {
-        this(factory.create("eks", "eks-access-entries.json", new TypeReference<Map<String, StoredEntry>>() {}), iam);
+    public EksAccessEntryService(StorageFactory factory, IamService iam, RequestCallerResolver callers) {
+        this(factory.create("eks", "eks-access-entries.json", new TypeReference<Map<String, StoredEntry>>() {}), iam,
+                Clock.systemUTC(), callers);
     }
 
     EksAccessEntryService(StorageBackend<String, StoredEntry> entries, IamService iam) {
@@ -61,16 +76,40 @@ public class EksAccessEntryService {
     }
 
     EksAccessEntryService(StorageBackend<String, StoredEntry> entries, IamService iam, Clock clock) {
+        this(entries, iam, clock, null);
+    }
+
+    EksAccessEntryService(StorageBackend<String, StoredEntry> entries, IamService iam, Clock clock,
+                          RequestCallerResolver callers) {
         this.entries = entries;
         this.iam = iam;
         this.clock = clock;
+        this.callers = callers;
     }
 
+    /**
+     * The ARN of the IAM user or role making the current request, a principal an access entry can name, as the
+     * creator of a cluster it creates; null for another caller, an account's root say, or with none to ask.
+     */
+    public String requestPrincipal() {
+        if (callers == null) {
+            return null;
+        }
+        CallerArns caller = callers.caller();
+        return CallerArns.TYPE_USER.equals(caller.principalType())
+                || CallerArns.TYPE_ASSUMED_ROLE.equals(caller.principalType()) ? caller.principalArn() : null;
+    }
+
+    /**
+     * An access entry as stored, with the unique id of the principal it was made for, the token that made it, its
+     * associated access policies, and the Kubernetes rules an AWS service gave its own role's entry with it.
+     */
     @RegisterForReflection
     public record StoredEntry(AccessEntry entry, String principalId, String clientRequestToken,
-                              List<AssociatedAccessPolicy> accessPolicies) {
+                              List<AssociatedAccessPolicy> accessPolicies, List<KubernetesPolicyRule> rules) {
         public StoredEntry {
             accessPolicies = accessPolicies == null ? List.of() : List.copyOf(accessPolicies);
+            rules = rules == null ? List.of() : List.copyOf(rules);
         }
     }
 
@@ -120,7 +159,7 @@ public class EksAccessEntryService {
         policies.add(association);
         policies.sort(Comparator.comparing(AssociatedAccessPolicy::policyArn));
         entries.put(prefix(cluster) + principal, new StoredEntry(stored.entry(), stored.principalId(),
-                stored.clientRequestToken(), policies));
+                stored.clientRequestToken(), policies, stored.rules()));
         return association;
     }
 
@@ -143,7 +182,7 @@ public class EksAccessEntryService {
             return; // EKS documents no error for a policy the entry does not hold
         }
         entries.put(prefix(cluster) + principal, new StoredEntry(stored.entry(), stored.principalId(),
-                stored.clientRequestToken(), policies));
+                stored.clientRequestToken(), policies, stored.rules()));
     }
 
     private StoredEntry storedEntry(Cluster cluster, String principal) {
@@ -157,11 +196,11 @@ public class EksAccessEntryService {
             throw invalid("accessScope.type is required");
         }
         List<String> namespaces = scope.namespaces() == null ? List.of() : scope.namespaces();
-        if ("cluster".equals(scope.type())) {
+        if (CLUSTER_SCOPE.equals(scope.type())) {
             if (!namespaces.isEmpty()) {
                 throw invalid("namespaces can only be specified for a namespace access scope");
             }
-            return new AccessScope("cluster", List.of());
+            return new AccessScope(CLUSTER_SCOPE, List.of());
         }
         if (!"namespace".equals(scope.type())) {
             throw invalid("accessScope.type must be cluster or namespace");
@@ -254,7 +293,7 @@ public class EksAccessEntryService {
         double now = EpochSeconds.fromMillis(clock.millis());
         AccessEntry entry = new AccessEntry(entryArn(cluster, arn, role), cluster.getName(), principal,
                 type, username, List.copyOf(groups), Map.copyOf(tags), now, now);
-        entries.put(key, new StoredEntry(entry, principalId, token, List.of()));
+        entries.put(key, new StoredEntry(entry, principalId, token, List.of(), List.of()));
         return entry;
     }
 
@@ -294,7 +333,7 @@ public class EksAccessEntryService {
                 current.type(), username, List.copyOf(groups), current.tags(), current.createdAt(),
                 EpochSeconds.fromMillis(clock.millis()));
         entries.put(prefix(cluster) + principal, new StoredEntry(updated, stored.principalId(),
-                stored.clientRequestToken(), stored.accessPolicies()));
+                stored.clientRequestToken(), stored.accessPolicies(), stored.rules()));
         return updated;
     }
 
@@ -349,52 +388,134 @@ public class EksAccessEntryService {
         if (cluster.getAccessConfig() == null || "CONFIG_MAP".equals(cluster.getAccessConfig().authenticationMode())) {
             return;
         }
-        ensureRoleEntry(cluster, nodeRoleArn, AUTO_MODE_NODE_TYPE, AUTO_MODE_NODE_USERNAME, List.of("system:nodes"),
-                AUTO_MODE_NODE_POLICY);
+        ensureEntry(cluster, nodeRoleArn, AUTO_MODE_NODE_TYPE, AUTO_MODE_NODE_USERNAME, List.of("system:nodes"),
+                AUTO_MODE_NODE_POLICY, CLUSTER_SCOPE, List.of());
     }
 
     /**
      * Makes the STANDARD access entry an AWS service makes for its own service-linked role {@code roleArn} on
-     * {@code cluster}: the username EKS gives a role, no Kubernetes group and no access policy. A caller can't make
-     * one, as the EKS user guide says ("You cannot create access entries where the principal ARN is a service linked
-     * role"), so {@link #create} refuses it. The service makes it only for a cluster whose authentication mode has
-     * access entries. An entry the role already has is kept as it is; nothing is made for a role IAM doesn't have.
+     * {@code cluster}: the username EKS gives a role, no Kubernetes group and no access policy, with the Kubernetes
+     * {@code rules} the service gives it on the whole cluster. A caller can't make one, as the EKS user guide says
+     * ("You cannot create access entries where the principal ARN is a service linked role"), so {@link #create}
+     * refuses it.
+     * The service makes it only for a cluster whose authentication mode has access entries. An entry the role already
+     * has is kept as it is; nothing is made for a role IAM doesn't have.
      */
-    public synchronized void ensureServiceLinkedRoleEntry(Cluster cluster, String roleArn) {
+    public synchronized void ensureServiceLinkedRoleEntry(Cluster cluster, String roleArn,
+                                                          List<KubernetesPolicyRule> rules) {
         if (roleArn != null && AwsArnUtils.isArn(roleArn)) {
-            ensureRoleEntry(cluster, roleArn, "STANDARD", defaultUsername(roleArn), List.of(), null);
+            ensureEntry(cluster, roleArn, "STANDARD", defaultUsername(roleArn), List.of(), null, null, rules);
         }
     }
 
     /**
-     * Stores the entry a service makes for the role {@code roleArn} on {@code cluster}, of {@code type}, with
-     * {@code policyName} on the cluster when it names one. Nothing when the role has an entry or IAM has no such role.
+     * Makes the access entry EKS makes for the IAM user or role that created {@code cluster}, as the EKS API reference
+     * describes {@code bootstrapClusterCreatorAdminPermissions} ("Specifies whether or not the cluster creator IAM
+     * principal was set as a cluster admin access entry during cluster creation time. The default value is true."): a
+     * STANDARD entry with the username EKS gives the principal, no Kubernetes group, and the access policy in the
+     * access scope the vendored {@link EksAccessPolicyPermissions#clusterCreator()} names. The user guide has EKS make
+     * it as well when a cluster that used the aws-auth ConfigMap turns access entries on ("only the access entry for
+     * the original cluster creator is automatically created upon enabling access entries"). Nothing for a cluster
+     * without access entries, with that permission off, or whose creator Floci didn't record as an IAM user or role,
+     * nor for a principal IAM no longer has; an entry the principal already has is kept as it is.
      */
-    private void ensureRoleEntry(Cluster cluster, String roleArn, String type, String username, List<String> groups,
-                                 String policyName) {
-        if (roleArn == null || !AwsArnUtils.isArn(roleArn)) {
+    public synchronized void ensureCreatorEntry(Cluster cluster) {
+        AccessConfig access = cluster.getAccessConfig();
+        String creator = cluster.getCreatorPrincipalArn();
+        if (creator == null || !AwsArnUtils.isArn(creator) || access == null
+                || "CONFIG_MAP".equals(access.authenticationMode())
+                || !Boolean.TRUE.equals(access.bootstrapClusterCreatorAdminPermissions())) {
             return;
         }
-        String key = prefix(cluster) + roleArn;
+        EksAccessPolicyPermissions.Creator policy = EksAccessPolicyPermissions.clusterCreator();
+        ensureEntry(cluster, creator, "STANDARD", defaultUsername(creator), List.of(), policy.policy(),
+                policy.scopeType(), List.of());
+    }
+
+    /**
+     * Stores the entry EKS makes for the IAM principal {@code principalArn} on {@code cluster}, of {@code type}, with
+     * {@code policyName} in an access scope of {@code scopeType} when it names one, and {@code rules}. Nothing when the
+     * principal has an entry, or IAM has no such role, nor such a user for a type a user can have.
+     */
+    private void ensureEntry(Cluster cluster, String principalArn, String type, String username, List<String> groups,
+                             String policyName, String scopeType, List<KubernetesPolicyRule> rules) {
+        if (principalArn == null || !AwsArnUtils.isArn(principalArn)) {
+            return;
+        }
+        String key = prefix(cluster) + principalArn;
         if (entries.get(key).isPresent()) {
             return;
         }
-        AwsArnUtils.Arn arn = AwsArnUtils.parse(roleArn);
+        AwsArnUtils.Arn arn = AwsArnUtils.parse(principalArn);
         String name = arn.resource().substring(arn.resource().lastIndexOf('/') + 1);
-        Optional<String> roleId = arn.resource().startsWith("role/")
-                ? iam.findRole(arn.accountId(), name).filter(found -> roleArn.equals(found.getArn()))
+        boolean role = arn.resource().startsWith("role/");
+        Optional<String> principalId = role
+                ? iam.findRole(arn.accountId(), name).filter(found -> principalArn.equals(found.getArn()))
                         .map(IamRole::getRoleId)
-                : Optional.empty();
-        if (roleId.isEmpty()) {
+                : arn.resource().startsWith("user/") && "STANDARD".equals(type)
+                        ? iam.findUser(arn.accountId(), name).filter(found -> principalArn.equals(found.getArn()))
+                                .map(IamUser::getUserId)
+                        : Optional.empty();
+        if (principalId.isEmpty()) {
             return;
         }
         double now = EpochSeconds.fromMillis(clock.millis());
-        AccessEntry entry = new AccessEntry(entryArn(cluster, arn, true), cluster.getName(), roleArn, type, username,
-                groups, Map.of(), now, now);
+        AccessEntry entry = new AccessEntry(entryArn(cluster, arn, role), cluster.getName(), principalArn, type,
+                username, groups, Map.of(), now, now);
         List<AssociatedAccessPolicy> policies = policyName == null ? List.of() : List.of(new AssociatedAccessPolicy(
                 accessPolicyArn(AwsArnUtils.parse(cluster.getArn()).partition(), policyName),
-                new AccessScope("cluster", List.of()), now, now));
-        entries.put(key, new StoredEntry(entry, roleId.get(), null, policies));
+                new AccessScope(scopeType, List.of()), now, now));
+        entries.put(key, new StoredEntry(entry, principalId.get(), null, policies, rules));
+    }
+
+    /**
+     * The STANDARD access entry {@code principal} has on {@code cluster}, read in place in {@code accountId}, the
+     * cluster's, when it was made for the IAM principal whose unique id is {@code principalId}. One made for a
+     * principal since deleted is not, as the EKS user guide says of a principal made again under the same ARN: "the
+     * access entry won't work. This is because even though the ARN is the same for the recreated IAM principal, the
+     * roleID or userID ... is different".
+     */
+    synchronized Optional<AccessEntry> standardEntry(Cluster cluster, String accountId, String principal,
+                                                     String principalId) {
+        if (cluster.getAccessConfig() == null || "CONFIG_MAP".equals(cluster.getAccessConfig().authenticationMode())) {
+            return Optional.empty();
+        }
+        return AccountAwareStorageBackend.readInAccount(entries, accountId, prefix(cluster) + principal)
+                .filter(stored -> principalId != null && principalId.equals(stored.principalId()))
+                .map(StoredEntry::entry)
+                .filter(entry -> "STANDARD".equals(entry.type()));
+    }
+
+    /**
+     * What the token webhook gives a Kubernetes identity named {@code username} that {@code entry} authenticated, so
+     * {@link #allows} decides its requests on that entry: signed with this instance's key, for that username alone.
+     */
+    String entryMarker(String username, AccessEntry entry) {
+        return entryMarkers.issue(username, entry.principalArn() + "\n" + entry.accessEntryArn());
+    }
+
+    /**
+     * Whether the access policies associated with the access entry {@code marker} names, as {@link #entryMarker} gave
+     * it to {@code username}, or the rules a service gave it, allow {@code request} on {@code cluster}, read in
+     * {@code accountId}. Not for a marker this instance didn't give that username, nor once the entry is deleted, made
+     * again or no longer STANDARD.
+     */
+    synchronized boolean allows(Cluster cluster, String accountId, String username, String marker,
+                                EksAccessPolicyPermissions.Request request) {
+        String marked = marker == null || username == null ? null : entryMarkers.cursorOf(username, marker);
+        int separator = marked == null ? -1 : marked.indexOf('\n');
+        if (separator < 0 || cluster.getAccessConfig() == null
+                || "CONFIG_MAP".equals(cluster.getAccessConfig().authenticationMode())) {
+            return false;
+        }
+        String principal = marked.substring(0, separator);
+        String entryArn = marked.substring(separator + 1);
+        return AccountAwareStorageBackend.readInAccount(entries, accountId, prefix(cluster) + principal)
+                .filter(stored -> stored.entry() != null && entryArn.equals(stored.entry().accessEntryArn())
+                        && "STANDARD".equals(stored.entry().type()))
+                .filter(stored -> EksAccessPolicyPermissions.allows(stored.accessPolicies(), request)
+                        || EksAccessPolicyPermissions.allowedBy(stored.rules(), request))
+                .isPresent();
     }
 
     synchronized Optional<AccessEntry> workerEntry(Cluster cluster, String accountId, String principal, String roleId) {
@@ -468,7 +589,7 @@ public class EksAccessEntryService {
                             current.principalArn(), current.type(), current.username(), current.kubernetesGroups(),
                             tags, current.createdAt(), current.modifiedAt());
                     entries.put(key, new StoredEntry(retagged, stored.principalId(), stored.clientRequestToken(),
-                            stored.accessPolicies()));
+                            stored.accessPolicies(), stored.rules()));
                 }
                 return Optional.of(tags);
             }
